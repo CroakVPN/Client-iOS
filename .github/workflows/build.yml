@@ -1,0 +1,172 @@
+name: Build CroakVPN iOS
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      singbox_version:
+        description: 'sing-box version (e.g. 1.13.4)'
+        required: false
+        default: ''
+
+env:
+  SINGBOX_VERSION: "1.13.4"
+  GO_VERSION: "1.24.1"
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16
+        run: sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer
+
+      - name: Install tools
+        run: |
+          brew install xcodegen
+          echo "XcodeGen installed"
+
+      # ──────────────────────────────────────────────
+      # Сборка Libbox (sing-box как iOS библиотека)
+      # ──────────────────────────────────────────────
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Install gomobile
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          gomobile init
+
+      - name: Override sing-box version (if specified)
+        if: github.event.inputs.singbox_version != ''
+        run: echo "SINGBOX_VERSION=${{ github.event.inputs.singbox_version }}" >> $GITHUB_ENV
+
+      - name: Build Libbox.xcframework
+        run: |
+          echo "📦 Building sing-box v${SINGBOX_VERSION} as iOS library..."
+
+          # Клонируем sing-box
+          git clone --branch "v${SINGBOX_VERSION}" --depth 1 \
+            https://github.com/SagerNet/sing-box.git /tmp/sing-box
+          cd /tmp/sing-box
+
+          # Собираем Libbox для iOS
+          make lib_install 2>/dev/null || true
+
+          # gomobile bind для iOS (arm64)
+          mkdir -p build
+          gomobile bind -v \
+            -target ios \
+            -libname box \
+            -o build/Libbox.xcframework \
+            ./experimental/libbox
+
+          echo "✅ Libbox.xcframework built successfully"
+          ls -la build/Libbox.xcframework/
+          du -sh build/Libbox.xcframework/
+
+          # Копируем в проект
+          cp -R build/Libbox.xcframework "$GITHUB_WORKSPACE/Libbox.xcframework"
+
+      # ──────────────────────────────────────────────
+      # Генерация и сборка Xcode проекта
+      # ──────────────────────────────────────────────
+      - name: Generate .xcodeproj
+        run: xcodegen generate
+
+      - name: Build CroakVPN iOS (unsigned .app)
+        run: |
+          xcodebuild \
+            -project CroakVPN-iOS.xcodeproj \
+            -scheme CroakVPN-iOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Build PacketTunnel extension (unsigned)
+        run: |
+          # Extension собирается как зависимость, проверяем что он есть
+          PRODUCTS="build/Build/Products/Release-iphoneos"
+          echo "Build products:"
+          find "$PRODUCTS" -name "*.app" -o -name "*.appex" | head -20
+
+      # ──────────────────────────────────────────────
+      # Упаковка в .ipa
+      # ──────────────────────────────────────────────
+      - name: Package as .ipa
+        run: |
+          PRODUCTS="build/Build/Products/Release-iphoneos"
+          APP=$(find "$PRODUCTS" -name "CroakVPN.app" -type d | head -1)
+
+          if [ -z "$APP" ]; then
+            echo "❌ CroakVPN.app not found"
+            find "$PRODUCTS" -type d | head -30
+            exit 1
+          fi
+
+          echo "📱 Found app: $APP"
+
+          # Создаём Payload для .ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+
+          # Упаковываем
+          zip -r CroakVPN-iOS-unsigned.ipa Payload/
+          rm -rf Payload
+
+          echo "✅ IPA created:"
+          ls -lh CroakVPN-iOS-unsigned.ipa
+
+      # ──────────────────────────────────────────────
+      # Также делаем .tipa для TrollStore
+      # ──────────────────────────────────────────────
+      - name: Package as .tipa (TrollStore)
+        run: |
+          # .tipa = тот же .ipa, просто с другим расширением
+          cp CroakVPN-iOS-unsigned.ipa CroakVPN-iOS.tipa
+          echo "✅ TIPA created for TrollStore"
+
+      # ──────────────────────────────────────────────
+      # Upload артефакты
+      # ──────────────────────────────────────────────
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CroakVPN-iOS-unsigned
+          path: CroakVPN-iOS-unsigned.ipa
+          retention-days: 30
+
+      - name: Upload TrollStore artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CroakVPN-iOS-TrollStore
+          path: CroakVPN-iOS.tipa
+          retention-days: 30
+
+      # ──────────────────────────────────────────────
+      # Создание Release при push тега
+      # ──────────────────────────────────────────────
+      - name: Create Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            CroakVPN-iOS-unsigned.ipa
+            CroakVPN-iOS.tipa
+          generate_release_notes: true
